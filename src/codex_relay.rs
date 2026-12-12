@@ -323,19 +323,21 @@ fn forward(
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::net::UnixStream;
+    use std::io::ErrorKind;
+    use std::os::unix::net::{UnixListener, UnixStream};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    use anyhow::Result;
+    use anyhow::{Result, ensure};
     use serde_json::{Value, json};
     use tungstenite::Message;
 
-    use super::{POLL, forward};
+    use super::{POLL, connect};
     use crate::codex_events::Events;
     use crate::codex_launch::LaunchOverrides;
     use crate::model::NewSession;
     use crate::store::Store;
+    use crate::tmux::Tmux;
 
     #[test]
     fn terminal_connection_preserves_rpc_approvals_and_records_backend_identity() -> Result<()> {
@@ -355,26 +357,32 @@ mod tests {
         })?;
         let (terminal, relay) = UnixStream::pair()?;
         terminal.set_read_timeout(Some(Duration::from_secs(3)))?;
-        let (backend_input, upstream) = UnixStream::pair()?;
-        backend_input.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let backend_path = directory.path().join("backend.sock");
+        let listener = UnixListener::bind(&backend_path)?;
+        listener.set_nonblocking(true)?;
         let cwd = directory.path().to_path_buf();
         let worker = thread::spawn(move || -> Result<()> {
-            let mut websocket = tungstenite::accept(relay)?;
-            websocket.get_mut().set_read_timeout(Some(POLL))?;
-            let (mut backend, _) = tungstenite::client("ws://127.0.0.1/", upstream)?;
-            backend.get_mut().set_read_timeout(Some(POLL))?;
             let mut events = Events::new("pane".to_owned(), None, cwd);
             let overrides = LaunchOverrides::parse(&["--model=example-model".to_owned()])?;
-            forward(
-                &mut websocket,
-                &mut backend,
-                &store,
-                &mut events,
-                &overrides,
-                None,
-            )
+            let tmux = Tmux::new("fixture", "fixture", std::env::current_exe()?);
+            connect(relay, &backend_path, &store, &mut events, &overrides, &tmux)
         });
         let (mut client, _) = tungstenite::client("ws://127.0.0.1/", terminal)?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let backend_input = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    ensure!(
+                        Instant::now() < deadline,
+                        "relay did not connect to the backend socket"
+                    );
+                    thread::sleep(POLL);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
+        backend_input.set_read_timeout(Some(Duration::from_secs(3)))?;
         let mut backend = tungstenite::accept(backend_input)?;
         let request = json!({"id":1,"method":"thread/start","params":{}});
         client.send(Message::Text(request.to_string().into()))?;
