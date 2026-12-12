@@ -133,10 +133,11 @@ pub(crate) fn run(paths: &Paths, session_id: &str, directory: PathBuf) -> Result
             .is_some_and(|id| Uuid::parse_str(id).is_ok()),
         "invalid Codex relay directory"
     );
-    let _directory = SocketDirectory {
-        path: directory.clone(),
+    let directory_guard = SocketDirectory {
+        path: directory,
         cleanup: true,
     };
+    let directory = &directory_guard.path;
     let config = Config::load_or_create(paths)?;
     let store = Store::open(&paths.database)?;
     let session = store
@@ -232,12 +233,13 @@ fn connect(
     let result = forward(
         &mut websocket,
         &mut input,
-        receiver,
+        &receiver,
         store,
         events,
         overrides,
         Some(tmux),
     );
+    drop(receiver);
     drop(input);
     let _ = child.kill();
     let _ = child.wait();
@@ -264,7 +266,7 @@ fn read_message(reader: &mut impl BufRead) -> Result<Option<String>> {
 fn forward(
     websocket: &mut WebSocket<UnixStream>,
     input: &mut impl Write,
-    receiver: Receiver<Result<Option<String>>>,
+    receiver: &Receiver<Result<Option<String>>>,
     store: &Store,
     events: &mut Events,
     overrides: &LaunchOverrides,
@@ -363,7 +365,7 @@ mod tests {
             forward(
                 &mut websocket,
                 &mut &upstream,
-                receiver,
+                &receiver,
                 &store,
                 &mut events,
                 &overrides,

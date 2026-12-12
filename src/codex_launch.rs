@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, ensure};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 #[derive(Default)]
 pub(crate) struct LaunchOverrides {
     params: BTreeMap<String, Value>,
-    config: BTreeMap<String, Value>,
+    config: Map<String, Value>,
     additional_dirs: Vec<String>,
 }
 
@@ -28,7 +28,7 @@ impl LaunchOverrides {
                 "-c" | "--config" => result.add_config(&value(&mut args)?)?,
                 "--enable" | "--disable" => {
                     let key = format!("features.{}", value(&mut args)?);
-                    result.config.insert(key, json!(flag == "--enable"));
+                    result.add_config(&format!("{key}={}", flag == "--enable"))?;
                 }
                 "--search" => {
                     result.config.insert("web_search".to_owned(), json!("live"));
@@ -99,10 +99,8 @@ impl LaunchOverrides {
         let text = std::fs::read_to_string(home.join(format!("{name}.config.toml")))
             .context("read Codex launch profile")?;
         let table: toml::Table = toml::from_str(&text).context("parse Codex launch profile")?;
-        for (key, value) in table {
-            self.config
-                .entry(key)
-                .or_insert(serde_json::to_value(value)?);
+        if let Value::Object(profile) = serde_json::to_value(table)? {
+            merge(&mut self.config, &profile, false);
         }
         Ok(())
     }
@@ -111,10 +109,18 @@ impl LaunchOverrides {
         let (key, text) = assignment
             .split_once('=')
             .context("Codex -c requires key=value")?;
-        let value = text
-            .parse::<toml::Value>()
-            .map_or_else(|_| json!(text), |value| json!(value));
-        self.config.insert(key.trim().to_owned(), value);
+        let table = toml::from_str::<toml::Table>(assignment)
+            .or_else(|_| {
+                toml::from_str(&format!(
+                    "{}={}",
+                    key.trim(),
+                    toml::Value::String(text.to_owned())
+                ))
+            })
+            .context("parse Codex configuration override")?;
+        if let Value::Object(config) = serde_json::to_value(table)? {
+            merge(&mut self.config, &config, true);
+        }
         Ok(())
     }
 
@@ -148,18 +154,24 @@ impl LaunchOverrides {
                 *config = json!({});
             }
             if let Some(config) = config.as_object_mut() {
-                for (key, value) in &self.config {
-                    config.entry(key).or_insert_with(|| value.clone());
-                }
+                merge(config, &self.config, false);
                 if !self.additional_dirs.is_empty() {
-                    config.insert(
-                        "sandbox_workspace_write.writable_roots".to_owned(),
-                        json!(self.additional_dirs),
-                    );
+                    let workspace = config
+                        .entry("sandbox_workspace_write")
+                        .or_insert_with(|| json!({}));
+                    if let Some(workspace) = workspace.as_object_mut() {
+                        let roots = workspace
+                            .entry("writable_roots")
+                            .or_insert_with(|| json!([]));
+                        if let Some(roots) = roots.as_array_mut() {
+                            append_roots(roots, &self.additional_dirs);
+                        }
+                    }
                 }
             }
         }
         if !self.additional_dirs.is_empty() {
+            let primary = params["cwd"].clone();
             let roots = params
                 .entry("runtimeWorkspaceRoots")
                 .or_insert_with(|| json!([]));
@@ -167,19 +179,33 @@ impl LaunchOverrides {
                 *roots = json!([]);
             }
             if let Some(roots) = roots.as_array_mut() {
-                if let Ok(cwd) = std::env::current_dir() {
-                    let cwd = json!(cwd);
-                    if !roots.contains(&cwd) {
-                        roots.push(cwd);
-                    }
+                if !roots.contains(&primary) {
+                    roots.push(primary);
                 }
-                for directory in &self.additional_dirs {
-                    let root = json!(directory);
-                    if !roots.contains(&root) {
-                        roots.push(root);
-                    }
-                }
+                append_roots(roots, &self.additional_dirs);
             }
+        }
+    }
+}
+
+fn merge(target: &mut Map<String, Value>, incoming: &Map<String, Value>, overwrite: bool) {
+    for (key, value) in incoming {
+        match (target.get_mut(key), value.as_object()) {
+            (Some(Value::Object(current)), Some(next)) => merge(current, next, overwrite),
+            (Some(current), _) if overwrite => *current = value.clone(),
+            (None, _) => {
+                target.insert(key.clone(), value.clone());
+            }
+            _ => {}
+        }
+    }
+}
+
+fn append_roots(roots: &mut Vec<Value>, directories: &[String]) {
+    for directory in directories {
+        let root = json!(directory);
+        if !roots.contains(&root) {
+            roots.push(root);
         }
     }
 }
@@ -214,7 +240,7 @@ mod tests {
             "high"
         );
         assert_eq!(
-            request["params"]["config"]["features.example_feature"],
+            request["params"]["config"]["features"]["example_feature"],
             true
         );
         assert_eq!(request["params"]["config"]["web_search"], "live");
@@ -232,5 +258,36 @@ mod tests {
             let args = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
             assert!(LaunchOverrides::parse(&args).is_err());
         }
+    }
+
+    #[test]
+    fn nested_config_and_workspace_roots_preserve_client_choices() -> Result<()> {
+        let args = [
+            "-c",
+            "features={alpha=true,beta=true}",
+            "--disable",
+            "alpha",
+            "--add-dir=/workspace/extra",
+        ]
+        .map(str::to_owned);
+        let overrides = LaunchOverrides::parse(&args)?;
+        let mut request = json!({"id":1,"method":"thread/resume","params":{
+            "cwd":"/workspace/selected","config":{"features":{"beta":false}},
+            "runtimeWorkspaceRoots":["/workspace/selected"]
+        }});
+        overrides.apply(&mut request, std::path::Path::new("/workspace/default"));
+        assert_eq!(
+            request["params"]["config"]["features"],
+            json!({"alpha":false,"beta":false})
+        );
+        assert_eq!(
+            request["params"]["runtimeWorkspaceRoots"],
+            json!(["/workspace/selected", "/workspace/extra"])
+        );
+        assert_eq!(
+            request["params"]["config"]["sandbox_workspace_write"]["writable_roots"],
+            json!(["/workspace/extra"])
+        );
+        Ok(())
     }
 }

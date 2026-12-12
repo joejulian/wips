@@ -340,4 +340,29 @@ mod tests {
         assert!(store.get_session("pane-a")?.unwrap().provider_ready);
         Ok(())
     }
+
+    #[test]
+    fn history_replay_preserves_the_current_prompt_title() -> Result<()> {
+        let (directory, store) = store()?;
+        let mut events = Events::new(
+            "pane-a".to_owned(),
+            Some("thread-a".to_owned()),
+            directory.path().to_path_buf(),
+        );
+        events.response(&store, &json!({"method":"item/completed","params":{"threadId":"thread-a","item":{
+            "id":"latest","type":"userMessage","content":[{"type":"text","text":"Current task title"}]
+        }}}))?;
+        events.request(
+            &json!({"id":1,"method":"thread/turns/list","params":{"threadId":"thread-a"}}),
+        )?;
+        events.response(&store, &json!({"id":1,"result":{"data":[{"items":[{
+            "id":"older","type":"userMessage","content":[{"type":"text","text":"Earlier task title"}]
+        }]}]}}))?;
+        assert_eq!(
+            store.get_session("pane-a")?.unwrap().title,
+            "Current task title"
+        );
+        assert_eq!(store.search("Earlier task title", false, 10)?.len(), 1);
+        Ok(())
+    }
 }
