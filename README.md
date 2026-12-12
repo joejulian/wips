@@ -218,6 +218,10 @@ through the same connection. Preset model, reasoning, approval, and sandbox
 choices apply to server thread requests. User changes in the terminal take
 precedence over these launch defaults.
 
+The relay supplies WIP and pane identifiers through each thread's shell
+environment policy. Shell tools retain their pane context after reconnects.
+The relay preserves other configured shell environment values.
+
 The relay runs separately from the WIPS runner. A runner reload preserves
 the terminal connection. A disconnected terminal can reconnect through the
 relay for 30 seconds. After that idle period, the relay removes its private

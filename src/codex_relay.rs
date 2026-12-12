@@ -15,7 +15,7 @@ use tungstenite::{Error as WsError, Message, WebSocket};
 use uuid::Uuid;
 
 use crate::codex_events::Events;
-use crate::codex_launch::LaunchOverrides;
+use crate::codex_launch::{LaunchOverrides, PANE_ENVIRONMENT};
 use crate::config::Config;
 use crate::paths::Paths;
 use crate::provider::CommandSpec;
@@ -144,7 +144,17 @@ pub(crate) fn run(paths: &Paths, session_id: &str, directory: PathBuf) -> Result
         .get_session(session_id)?
         .context("Codex relay WIP does not exist")?;
     let agent = config.agent(&session.agent)?;
-    let overrides = LaunchOverrides::parse(&agent.args)?;
+    let mut overrides = LaunchOverrides::parse(&agent.args)?;
+    let mut environment = std::collections::BTreeMap::new();
+    for key in PANE_ENVIRONMENT {
+        if let Some(value) = std::env::var_os(key) {
+            let value = value
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("{key} must be valid UTF-8"))?;
+            environment.insert(key.to_owned(), value);
+        }
+    }
+    overrides.bind_environment(environment);
     let tmux = Tmux::new(
         &config.tmux.socket,
         &config.tmux.session,
@@ -328,6 +338,7 @@ fn forward(
                 if !preserve_saved {
                     overrides.apply(&mut message, events.cwd());
                 }
+                overrides.apply_environment(&mut message);
                 events.request(&message)?;
                 backend.send(Message::Text(message.to_string().into()))?;
             }

@@ -3,14 +3,74 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Map, Value, json};
 
+pub(crate) const PANE_ENVIRONMENT: [&str; 8] = [
+    "WIPS_SESSION_ID",
+    "WIPS_EXECUTABLE",
+    "WIPS_STATE_DIR",
+    "WIPS_CONFIG",
+    "WIPS_TMUX_SOCKET",
+    "WIPS_TMUX_SESSION",
+    "TMUX",
+    "TMUX_PANE",
+];
+
 #[derive(Default)]
 pub(crate) struct LaunchOverrides {
     params: BTreeMap<String, Value>,
     config: Map<String, Value>,
     additional_dirs: Vec<String>,
+    environment: BTreeMap<String, String>,
 }
 
 impl LaunchOverrides {
+    pub(crate) fn bind_environment(&mut self, environment: BTreeMap<String, String>) {
+        self.environment = environment;
+    }
+
+    pub(crate) fn apply_environment(&self, message: &mut Value) {
+        if self.environment.is_empty()
+            || message["params"]["ephemeral"] == true
+            || !matches!(
+                message["method"].as_str(),
+                Some("thread/start" | "thread/resume" | "thread/fork")
+            )
+        {
+            return;
+        }
+        if !message["params"].is_null() && !message["params"].is_object() {
+            return;
+        }
+        for key in ["config", "shell_environment_policy", "set"] {
+            let target = match key {
+                "config" => &mut message["params"]["config"],
+                "shell_environment_policy" => {
+                    &mut message["params"]["config"]["shell_environment_policy"]
+                }
+                _ => &mut message["params"]["config"]["shell_environment_policy"]["set"],
+            };
+            if target.is_null() {
+                *target = json!({});
+            }
+            if !target.is_object() {
+                return;
+            }
+        }
+        if let (Some(policy), Some(defaults)) = (
+            message["params"]["config"]["shell_environment_policy"].as_object_mut(),
+            self.config
+                .get("shell_environment_policy")
+                .and_then(Value::as_object),
+        ) {
+            merge(policy, defaults, false);
+        }
+        if let Some(values) =
+            message["params"]["config"]["shell_environment_policy"]["set"].as_object_mut()
+        {
+            for (key, value) in &self.environment {
+                values.insert(key.clone(), json!(value));
+            }
+        }
+    }
     pub(crate) fn parse(args: &[String]) -> Result<Self> {
         let mut result = Self::default();
         let mut args = args.iter();
@@ -407,5 +467,29 @@ mod tests {
         assert_eq!(request["params"]["approvalPolicy"], "never");
         assert_eq!(request["params"]["config"]["network"]["enabled"], false);
         Ok(())
+    }
+
+    #[test]
+    fn pane_environment_is_thread_scoped_and_reapplied_on_reconnect() {
+        let mut overrides = LaunchOverrides::default();
+        overrides.bind_environment(std::collections::BTreeMap::from([
+            ("WIPS_SESSION_ID".to_owned(), "fixture-wip".to_owned()),
+            ("TMUX_PANE".to_owned(), "%9".to_owned()),
+        ]));
+        let mut request = json!({"method":"thread/resume","params":{"config":{
+            "shell_environment_policy":{"inherit":"none","set":{"EXAMPLE":"configured","TMUX_PANE":"stale"}}
+        }}});
+        overrides.apply_environment(&mut request);
+        let policy = &request["params"]["config"]["shell_environment_policy"];
+        assert_eq!(policy["inherit"], "none");
+        assert_eq!(policy["set"]["EXAMPLE"], "configured");
+        assert_eq!(policy["set"]["TMUX_PANE"], "%9");
+        assert_eq!(policy["set"]["WIPS_SESSION_ID"], "fixture-wip");
+        let mut reconnect = json!({"method":"thread/resume","params":{"threadId":"example"}});
+        overrides.apply_environment(&mut reconnect);
+        assert_eq!(
+            reconnect["params"]["config"]["shell_environment_policy"]["set"]["TMUX_PANE"],
+            "%9"
+        );
     }
 }
