@@ -201,7 +201,8 @@ and `["hook"]` is the argument vector, with no hook shell involved.
 
 WIPS starts the shared Codex daemon through `codex app-server daemon start`.
 Each Codex terminal connects through a private Unix socket relay. The relay
-uses `codex app-server proxy` to connect to the daemon.
+discovers the daemon socket through `codex app-server daemon version` and
+forwards WebSocket messages to that socket.
 
 The relay associates successful `thread/start`, `thread/resume`, and
 `thread/fork` responses with the pane's WIP record. Each association stores
@@ -265,25 +266,24 @@ WIPS is intentionally small and local:
   truth.
 - Provider adapters build native executable-plus-argv specifications. They do
   not invoke `sh -c` for configured agent programs.
-- Lifecycle hooks connect provider-assigned session IDs and messages back to the
-  durable logical WIP record for that pane.
+- Codex relays and Claude hooks connect provider conversation IDs and messages
+  to each pane's durable WIP record.
 
-This design favors transparent local state and ordinary CLI tools over a
-resident network service. It also means WIPS depends on tmux semantics and on
-the supported providers' lifecycle/resume contracts.
+WIPS uses local Unix sockets to connect Codex terminals to the shared daemon.
+It depends on tmux semantics and the supported providers' lifecycle and resume
+contracts.
 
 ## Safety and privacy
 
 WIPS does not store provider credentials or replace provider authentication.
 It does store working-directory paths, titles, provider session identifiers,
-and hook-supplied searchable prompt/response content in the local state
-database. Treat the state directory as sensitive and include it in any local
-backup policy deliberately.
+and searchable prompt and response content in the local state database.
+Treat the state directory as sensitive and include it in your backup policy.
 
-Configured agent arguments are never evaluated by WIPS as shell source. The
-Claude hook is also exec-form. Codex currently represents command hooks as a
-command string, so WIPS uses the fixed, quoted environment-variable command
-shown above and leaves Codex's hook trust gate enabled.
+WIPS passes configured agent arguments through native process APIs. Claude
+hooks use the executable and argument vector form. Codex relay directories use
+mode `0700`, and relay sockets use mode `0600`. Codex manages its own daemon
+authentication and user hook trust.
 
 Completing a WIP is explicit because it changes durable workflow state and may
 remove its live tmux pane. Review confirmation prompts before closing panes or

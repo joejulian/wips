@@ -1,11 +1,10 @@
 use std::fs::{self, DirBuilder};
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::ErrorKind;
 use std::net::Shutdown;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -25,7 +24,6 @@ use crate::tmux::Tmux;
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(25);
-const MAX_MESSAGE: u64 = 64 * 1024 * 1024;
 
 struct SocketDirectory {
     path: PathBuf,
@@ -150,16 +148,7 @@ pub(crate) fn run(paths: &Paths, session_id: &str, directory: PathBuf) -> Result
         &config.tmux.session,
         std::env::current_exe()?,
     );
-    let status = Command::new(&agent.program)
-        .args(["app-server", "daemon", "start"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .status()
-        .context("start shared Codex backend")?;
-    ensure!(
-        status.success(),
-        "shared Codex backend startup failed ({status})"
-    );
+    let mut backend_socket = ensure_backend(&agent.program)?;
     let socket = directory.join("relay.sock");
     let listener = UnixListener::bind(&socket).context("bind Codex relay socket")?;
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
@@ -176,13 +165,14 @@ pub(crate) fn run(paths: &Paths, session_id: &str, directory: PathBuf) -> Result
                     Events::new(session_id.to_owned(), current.agent_session_id, current.cwd);
                 if let Err(error) = connect(
                     stream,
-                    &agent.program,
+                    &backend_socket,
                     &store,
                     &mut events,
                     &overrides,
                     &tmux,
                 ) {
                     eprintln!("wips: Codex relay connection failed: {error:#}");
+                    backend_socket = ensure_backend(&agent.program)?;
                 }
                 idle_since = Instant::now();
             }
@@ -198,9 +188,43 @@ pub(crate) fn run(paths: &Paths, session_id: &str, directory: PathBuf) -> Result
     }
 }
 
+fn ensure_backend(program: &str) -> Result<PathBuf> {
+    let status = Command::new(program)
+        .args(["app-server", "daemon", "start"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .status()
+        .context("start shared Codex backend")?;
+    ensure!(
+        status.success(),
+        "shared Codex backend startup failed ({status})"
+    );
+    let version = Command::new(program)
+        .args(["app-server", "daemon", "version"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::inherit())
+        .output()
+        .context("locate shared Codex backend")?;
+    ensure!(
+        version.status.success(),
+        "shared Codex backend discovery failed"
+    );
+    let info: Value =
+        serde_json::from_slice(&version.stdout).context("parse shared Codex backend status")?;
+    let socket = info["socketPath"]
+        .as_str()
+        .context("shared Codex backend has no control socket")?;
+    let socket = PathBuf::from(socket);
+    ensure!(
+        socket.is_absolute(),
+        "Codex backend socket path must be absolute"
+    );
+    Ok(socket)
+}
+
 fn connect(
     stream: UnixStream,
-    program: &str,
+    backend_socket: &Path,
     store: &Store,
     events: &mut Events,
     overrides: &LaunchOverrides,
@@ -208,65 +232,48 @@ fn connect(
 ) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let mut websocket = tungstenite::accept(stream).context("accept Codex WebSocket handshake")?;
-    websocket.get_mut().set_read_timeout(Some(POLL))?;
-    let mut child = Command::new(program)
-        .args(["app-server", "proxy"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .context("connect to shared Codex backend")?;
-    let mut input = child.stdin.take().context("open Codex proxy input")?;
-    let output = child.stdout.take().context("open Codex proxy output")?;
-    let (sender, receiver) = mpsc::sync_channel(64);
-    let reader = thread::spawn(move || {
-        let mut reader = BufReader::new(output);
-        loop {
-            let line = read_message(&mut reader);
-            let done = !matches!(&line, Ok(Some(_)));
-            if sender.send(line).is_err() || done {
-                break;
-            }
-        }
-    });
+    let mut terminal = tungstenite::accept(stream).context("accept Codex WebSocket handshake")?;
+    let stream = UnixStream::connect(backend_socket).context("connect to shared Codex backend")?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let (mut backend, _) = tungstenite::client("ws://127.0.0.1/", stream)
+        .context("connect Codex backend WebSocket")?;
+    terminal.get_mut().set_read_timeout(Some(POLL))?;
+    backend.get_mut().set_read_timeout(Some(POLL))?;
     let result = forward(
-        &mut websocket,
-        &mut input,
-        &receiver,
+        &mut terminal,
+        &mut backend,
         store,
         events,
         overrides,
         Some(tmux),
     );
-    drop(receiver);
-    drop(input);
-    let _ = child.kill();
-    let _ = child.wait();
-    let _ = reader.join();
-    let _ = websocket.get_mut().shutdown(Shutdown::Both);
+    let _ = terminal.close(None);
+    let _ = backend.close(None);
+    let _ = terminal.get_mut().shutdown(Shutdown::Both);
+    let _ = backend.get_mut().shutdown(Shutdown::Both);
     result
 }
 
-fn read_message(reader: &mut impl BufRead) -> Result<Option<String>> {
-    let mut bytes = Vec::new();
-    let length = reader.take(MAX_MESSAGE + 1).read_until(b'\n', &mut bytes)?;
-    if length == 0 {
-        return Ok(None);
+fn read(websocket: &mut WebSocket<UnixStream>) -> Result<Option<Message>> {
+    match websocket.read() {
+        Ok(message) => Ok(Some(message)),
+        Err(WsError::Io(error))
+            if matches!(
+                error.kind(),
+                ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(WsError::ConnectionClosed | WsError::AlreadyClosed) => Ok(Some(Message::Close(None))),
+        Err(error) => Err(error).context("read Codex WebSocket"),
     }
-    ensure!(
-        length as u64 <= MAX_MESSAGE,
-        "Codex message exceeds the relay limit"
-    );
-    Ok(Some(
-        String::from_utf8(bytes).context("Codex proxy message is not UTF-8")?,
-    ))
 }
 
 fn forward(
-    websocket: &mut WebSocket<UnixStream>,
-    input: &mut impl Write,
-    receiver: &Receiver<Result<Option<String>>>,
+    terminal: &mut WebSocket<UnixStream>,
+    backend: &mut WebSocket<UnixStream>,
     store: &Store,
     events: &mut Events,
     overrides: &LaunchOverrides,
@@ -274,8 +281,8 @@ fn forward(
 ) -> Result<()> {
     loop {
         for _ in 0..64 {
-            match receiver.try_recv() {
-                Ok(Ok(Some(text))) => {
+            match read(backend)? {
+                Some(Message::Text(text)) => {
                     let message: Value =
                         serde_json::from_str(&text).context("parse Codex server message")?;
                     events.response(store, &message)?;
@@ -284,44 +291,39 @@ fn forward(
                             eprintln!("wips: Codex pane title update failed: {error:#}");
                         }
                     }
-                    websocket.send(Message::Text(text.into()))?;
+                    terminal.send(Message::Text(text))?;
                 }
-                Ok(Ok(None)) | Err(TryRecvError::Disconnected) => return Ok(()),
-                Ok(Err(error)) => return Err(error),
-                Err(TryRecvError::Empty) => break,
+                Some(Message::Binary(data)) => terminal.send(Message::Binary(data))?,
+                Some(Message::Close(frame)) => {
+                    let _ = terminal.close(frame);
+                    return Ok(());
+                }
+                Some(_) => backend.flush()?,
+                None => break,
             }
         }
-        match websocket.read() {
-            Ok(Message::Text(text)) => {
+        match read(terminal)? {
+            Some(Message::Text(text)) => {
                 let mut message: Value =
                     serde_json::from_str(&text).context("parse Codex terminal message")?;
                 overrides.apply(&mut message, events.cwd());
                 events.request(&message)?;
-                serde_json::to_writer(&mut *input, &message)?;
-                input.write_all(b"\n")?;
-                input.flush()?;
+                backend.send(Message::Text(message.to_string().into()))?;
             }
-            Ok(Message::Close(_)) | Err(WsError::ConnectionClosed | WsError::AlreadyClosed) => {
+            Some(Message::Binary(data)) => backend.send(Message::Binary(data))?,
+            Some(Message::Close(frame)) => {
+                let _ = backend.close(frame);
                 return Ok(());
             }
-            Ok(_) => {
-                websocket.flush()?;
-            }
-            Err(WsError::Io(error))
-                if matches!(
-                    error.kind(),
-                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                ) => {}
-            Err(error) => return Err(error).context("read Codex terminal WebSocket"),
+            Some(_) => terminal.flush()?,
+            None => {}
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::{BufRead, BufReader};
     use std::os::unix::net::UnixStream;
-    use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
 
@@ -353,19 +355,19 @@ mod tests {
         })?;
         let (terminal, relay) = UnixStream::pair()?;
         terminal.set_read_timeout(Some(Duration::from_secs(3)))?;
-        let (mut backend_input, upstream) = UnixStream::pair()?;
+        let (backend_input, upstream) = UnixStream::pair()?;
         backend_input.set_read_timeout(Some(Duration::from_secs(3)))?;
-        let (sender, receiver) = mpsc::sync_channel(64);
         let cwd = directory.path().to_path_buf();
         let worker = thread::spawn(move || -> Result<()> {
             let mut websocket = tungstenite::accept(relay)?;
             websocket.get_mut().set_read_timeout(Some(POLL))?;
+            let (mut backend, _) = tungstenite::client("ws://127.0.0.1/", upstream)?;
+            backend.get_mut().set_read_timeout(Some(POLL))?;
             let mut events = Events::new("pane".to_owned(), None, cwd);
             let overrides = LaunchOverrides::parse(&["--model=example-model".to_owned()])?;
             forward(
                 &mut websocket,
-                &mut &upstream,
-                &receiver,
+                &mut backend,
                 &store,
                 &mut events,
                 &overrides,
@@ -373,23 +375,23 @@ mod tests {
             )
         });
         let (mut client, _) = tungstenite::client("ws://127.0.0.1/", terminal)?;
+        let mut backend = tungstenite::accept(backend_input)?;
         let request = json!({"id":1,"method":"thread/start","params":{}});
         client.send(Message::Text(request.to_string().into()))?;
-        let mut text = String::new();
-        BufReader::new(&mut backend_input).read_line(&mut text)?;
-        let request: Value = serde_json::from_str(&text)?;
+        let request: Value = serde_json::from_str(backend.read()?.into_text()?.as_str())?;
         assert_eq!(request["params"]["model"], "example-model");
         let response = json!({"id":1,"result":{"thread":{"id":"example-thread"}}});
-        sender.send(Ok(Some(response.to_string())))?;
+        backend.send(Message::Text(response.to_string().into()))?;
         assert_eq!(client.read()?.into_text()?.as_str(), response.to_string());
         let approval = json!({"id":"approval","method":"item/commandExecution/requestApproval","params":{"threadId":"example-thread"}});
-        sender.send(Ok(Some(approval.to_string())))?;
+        backend.send(Message::Text(approval.to_string().into()))?;
         assert_eq!(client.read()?.into_text()?.as_str(), approval.to_string());
         let accepted = json!({"id":"approval","result":{"decision":"accept"}});
         client.send(Message::Text(accepted.to_string().into()))?;
-        text.clear();
-        BufReader::new(&mut backend_input).read_line(&mut text)?;
-        assert_eq!(serde_json::from_str::<Value>(&text)?, accepted);
+        assert_eq!(
+            serde_json::from_str::<Value>(backend.read()?.into_text()?.as_str())?,
+            accepted
+        );
         client.close(None)?;
         worker.join().expect("relay thread should finish")?;
         let store = Store::open(&database)?;
