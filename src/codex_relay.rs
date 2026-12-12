@@ -3,7 +3,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
@@ -20,6 +20,7 @@ use crate::config::Config;
 use crate::paths::Paths;
 use crate::provider::CommandSpec;
 use crate::store::Store;
+use crate::tmux::Tmux;
 
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -143,6 +144,11 @@ pub(crate) fn run(paths: &Paths, session_id: &str, directory: PathBuf) -> Result
         .context("Codex relay WIP does not exist")?;
     let agent = config.agent(&session.agent)?;
     let overrides = LaunchOverrides::parse(&agent.args)?;
+    let tmux = Tmux::new(
+        &config.tmux.socket,
+        &config.tmux.session,
+        std::env::current_exe()?,
+    );
     let status = Command::new(&agent.program)
         .args(["app-server", "daemon", "start"])
         .stdin(Stdio::null())
@@ -167,8 +173,14 @@ pub(crate) fn run(paths: &Paths, session_id: &str, directory: PathBuf) -> Result
                     .context("Codex relay WIP disappeared")?;
                 let mut events =
                     Events::new(session_id.to_owned(), current.agent_session_id, current.cwd);
-                if let Err(error) = connect(stream, &agent.program, &store, &mut events, &overrides)
-                {
+                if let Err(error) = connect(
+                    stream,
+                    &agent.program,
+                    &store,
+                    &mut events,
+                    &overrides,
+                    &tmux,
+                ) {
                     eprintln!("wips: Codex relay connection failed: {error:#}");
                 }
                 idle_since = Instant::now();
@@ -191,6 +203,7 @@ fn connect(
     store: &Store,
     events: &mut Events,
     overrides: &LaunchOverrides,
+    tmux: &Tmux,
 ) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
@@ -223,6 +236,7 @@ fn connect(
         store,
         events,
         overrides,
+        Some(tmux),
     );
     drop(input);
     let _ = child.kill();
@@ -254,6 +268,7 @@ fn forward(
     store: &Store,
     events: &mut Events,
     overrides: &LaunchOverrides,
+    tmux: Option<&Tmux>,
 ) -> Result<()> {
     loop {
         for _ in 0..64 {
@@ -262,6 +277,11 @@ fn forward(
                     let message: Value =
                         serde_json::from_str(&text).context("parse Codex server message")?;
                     events.response(store, &message)?;
+                    if let Some(tmux) = tmux {
+                        if let Err(error) = events.refresh_title(store, tmux) {
+                            eprintln!("wips: Codex pane title update failed: {error:#}");
+                        }
+                    }
                     websocket.send(Message::Text(text.into()))?;
                 }
                 Ok(Ok(None)) | Err(TryRecvError::Disconnected) => return Ok(()),
@@ -273,7 +293,7 @@ fn forward(
             Ok(Message::Text(text)) => {
                 let mut message: Value =
                     serde_json::from_str(&text).context("parse Codex terminal message")?;
-                overrides.apply(&mut message);
+                overrides.apply(&mut message, events.cwd());
                 events.request(&message)?;
                 serde_json::to_writer(&mut *input, &message)?;
                 input.write_all(b"\n")?;
@@ -347,6 +367,7 @@ mod tests {
                 &store,
                 &mut events,
                 &overrides,
+                None,
             )
         });
         let (mut client, _) = tungstenite::client("ws://127.0.0.1/", terminal)?;

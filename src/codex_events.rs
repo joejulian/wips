@@ -6,10 +6,193 @@ use serde_json::Value;
 
 use crate::model::MessageRole;
 use crate::store::Store;
+use crate::tmux::Tmux;
 
 enum Request {
     Select(u64),
     History(String),
+}
+
+pub(crate) struct Events {
+    session_id: String,
+    thread_id: Option<String>,
+    cwd: PathBuf,
+    pending: HashMap<String, Request>,
+    sequence: u64,
+    selected: u64,
+    title_changed: bool,
+}
+
+impl Events {
+    pub(crate) fn new(session_id: String, thread_id: Option<String>, cwd: PathBuf) -> Self {
+        Self {
+            session_id,
+            thread_id,
+            cwd,
+            pending: HashMap::new(),
+            sequence: 0,
+            selected: 0,
+            title_changed: false,
+        }
+    }
+
+    pub(crate) fn request(&mut self, message: &Value) -> Result<()> {
+        let Some(id) = message.get("id") else {
+            return Ok(());
+        };
+        let params = &message["params"];
+        let request = match message["method"].as_str() {
+            Some("thread/start" | "thread/resume" | "thread/fork")
+                if params["ephemeral"] != true =>
+            {
+                self.sequence += 1;
+                Request::Select(self.sequence)
+            }
+            Some("thread/read" | "thread/turns/list" | "thread/items/list") => {
+                let Some(thread_id) = params["threadId"].as_str() else {
+                    return Ok(());
+                };
+                Request::History(thread_id.to_owned())
+            }
+            _ => return Ok(()),
+        };
+        ensure!(
+            self.pending.len() < 1024,
+            "too many pending Codex history requests"
+        );
+        self.pending.insert(id.to_string(), request);
+        Ok(())
+    }
+
+    pub(crate) fn response(&mut self, store: &Store, message: &Value) -> Result<()> {
+        if message.get("method").is_some() {
+            return self.notification(store, message);
+        }
+        let Some(id) = message.get("id") else {
+            return Ok(());
+        };
+        let Some(request) = self.pending.remove(&id.to_string()) else {
+            return Ok(());
+        };
+        let Some(result) = message.get("result") else {
+            return Ok(());
+        };
+        match request {
+            Request::Select(sequence) if sequence >= self.selected => {
+                let thread = &result["thread"];
+                let id = thread["id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .context("Codex thread response has no conversation ID")?;
+                let cwd = thread["cwd"].as_str().map_or(self.cwd.as_path(), Path::new);
+                let path = thread["path"].as_str().map(Path::new);
+                store.register_provider_session(&self.session_id, id, path, cwd)?;
+                self.cwd = cwd.to_path_buf();
+                self.thread_id = Some(id.to_owned());
+                self.selected = sequence;
+                self.history(store, thread)?;
+                if let Some(page) = result.get("initialTurnsPage") {
+                    self.history(store, page)?;
+                }
+            }
+            Request::History(thread_id) if self.thread_id.as_deref() == Some(&thread_id) => {
+                self.history(store, result)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(crate) fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    pub(crate) fn refresh_title(&mut self, store: &Store, tmux: &Tmux) -> Result<()> {
+        if std::mem::take(&mut self.title_changed) {
+            if let Some(session) = store.get_session(&self.session_id)? {
+                if let Some(pane) = session.tmux_pane_id {
+                    tmux.set_pane_title(&pane, &crate::hook::safe_title(&session.title))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn notification(&mut self, store: &Store, message: &Value) -> Result<()> {
+        let params = &message["params"];
+        if self.thread_id.as_deref() != params["threadId"].as_str() {
+            return Ok(());
+        }
+        match message["method"].as_str() {
+            Some("item/completed") => self.item(store, &params["item"], false),
+            Some("turn/completed") => self.history(store, &params["turn"]),
+            _ => Ok(()),
+        }
+    }
+
+    fn history(&mut self, store: &Store, value: &Value) -> Result<()> {
+        // The client hydrates both legacy turns and paginated item entries.
+        if let Some(values) = value.as_array() {
+            for value in values {
+                self.history(store, value)?;
+            }
+        } else if let Some(object) = value.as_object() {
+            if object.contains_key("type") {
+                self.item(store, value, true)?;
+            } else {
+                for key in ["thread", "turns", "items", "data", "item"] {
+                    if let Some(value) = object.get(key) {
+                        self.history(store, value)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn item(&mut self, store: &Store, item: &Value, historical: bool) -> Result<()> {
+        let Some(thread_id) = &self.thread_id else {
+            return Ok(());
+        };
+        let Some(id) = item["id"].as_str() else {
+            return Ok(());
+        };
+        let (role, content) = match item["type"].as_str() {
+            Some("userMessage") => {
+                let text = item["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|part| part["type"] == "text")
+                    .filter_map(|part| part["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                (MessageRole::User, text)
+            }
+            Some("agentMessage") if item["phase"].is_null() || item["phase"] == "final_answer" => {
+                let Some(text) = item["text"].as_str() else {
+                    return Ok(());
+                };
+                (MessageRole::Assistant, text.to_owned())
+            }
+            _ => return Ok(()),
+        };
+        if !content.trim().is_empty() {
+            let message_id = format!("codex:{thread_id}:{id}");
+            if historical {
+                store.index_history_message_with_id(
+                    &self.session_id,
+                    &message_id,
+                    role,
+                    &content,
+                )?;
+            } else {
+                store.index_message_with_id(&self.session_id, &message_id, role, &content)?;
+                self.title_changed |= role == MessageRole::User;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -155,161 +338,6 @@ mod tests {
         assert_eq!(events.thread_id.as_deref(), Some("newer"));
         assert_eq!(events.pending.len(), 0);
         assert!(store.get_session("pane-a")?.unwrap().provider_ready);
-        Ok(())
-    }
-}
-
-pub(crate) struct Events {
-    session_id: String,
-    thread_id: Option<String>,
-    cwd: PathBuf,
-    pending: HashMap<String, Request>,
-    sequence: u64,
-    selected: u64,
-}
-
-impl Events {
-    pub(crate) fn new(session_id: String, thread_id: Option<String>, cwd: PathBuf) -> Self {
-        Self {
-            session_id,
-            thread_id,
-            cwd,
-            pending: HashMap::new(),
-            sequence: 0,
-            selected: 0,
-        }
-    }
-
-    pub(crate) fn request(&mut self, message: &Value) -> Result<()> {
-        let Some(id) = message.get("id") else {
-            return Ok(());
-        };
-        let params = &message["params"];
-        let request = match message["method"].as_str() {
-            Some("thread/start" | "thread/resume" | "thread/fork")
-                if params["ephemeral"] != true =>
-            {
-                self.sequence += 1;
-                Request::Select(self.sequence)
-            }
-            Some("thread/read" | "thread/turns/list" | "thread/items/list") => {
-                let Some(thread_id) = params["threadId"].as_str() else {
-                    return Ok(());
-                };
-                Request::History(thread_id.to_owned())
-            }
-            _ => return Ok(()),
-        };
-        ensure!(
-            self.pending.len() < 1024,
-            "too many pending Codex history requests"
-        );
-        self.pending.insert(id.to_string(), request);
-        Ok(())
-    }
-
-    pub(crate) fn response(&mut self, store: &Store, message: &Value) -> Result<()> {
-        if message.get("method").is_some() {
-            return self.notification(store, message);
-        }
-        let Some(id) = message.get("id") else {
-            return Ok(());
-        };
-        let Some(request) = self.pending.remove(&id.to_string()) else {
-            return Ok(());
-        };
-        let Some(result) = message.get("result") else {
-            return Ok(());
-        };
-        match request {
-            Request::Select(sequence) if sequence >= self.selected => {
-                let thread = &result["thread"];
-                let id = thread["id"]
-                    .as_str()
-                    .filter(|id| !id.is_empty())
-                    .context("Codex thread response has no conversation ID")?;
-                let cwd = thread["cwd"].as_str().map_or(self.cwd.as_path(), Path::new);
-                let path = thread["path"].as_str().map(Path::new);
-                store.register_provider_session(&self.session_id, id, path, cwd)?;
-                self.cwd = cwd.to_path_buf();
-                self.thread_id = Some(id.to_owned());
-                self.selected = sequence;
-                self.history(store, thread)?;
-                if let Some(page) = result.get("initialTurnsPage") {
-                    self.history(store, page)?;
-                }
-            }
-            Request::History(thread_id) if self.thread_id.as_deref() == Some(&thread_id) => {
-                self.history(store, result)?;
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    fn notification(&self, store: &Store, message: &Value) -> Result<()> {
-        let params = &message["params"];
-        if self.thread_id.as_deref() != params["threadId"].as_str() {
-            return Ok(());
-        }
-        match message["method"].as_str() {
-            Some("item/completed") => self.item(store, &params["item"]),
-            Some("turn/completed") => self.history(store, &params["turn"]),
-            _ => Ok(()),
-        }
-    }
-
-    fn history(&self, store: &Store, value: &Value) -> Result<()> {
-        // The client hydrates both legacy turns and paginated item entries.
-        if let Some(values) = value.as_array() {
-            for value in values {
-                self.history(store, value)?;
-            }
-        } else if let Some(object) = value.as_object() {
-            if object.contains_key("type") {
-                self.item(store, value)?;
-            } else {
-                for key in ["thread", "turns", "items", "data", "item"] {
-                    if let Some(value) = object.get(key) {
-                        self.history(store, value)?;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn item(&self, store: &Store, item: &Value) -> Result<()> {
-        let Some(thread_id) = &self.thread_id else {
-            return Ok(());
-        };
-        let Some(id) = item["id"].as_str() else {
-            return Ok(());
-        };
-        let (role, content) = match item["type"].as_str() {
-            Some("userMessage") => {
-                let text = item["content"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|part| part["type"] == "text")
-                    .filter_map(|part| part["text"].as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                (MessageRole::User, text)
-            }
-            Some("agentMessage") if item["phase"].is_null() || item["phase"] == "final_answer" => {
-                let Some(text) = item["text"].as_str() else {
-                    return Ok(());
-                };
-                (MessageRole::Assistant, text.to_owned())
-            }
-            _ => return Ok(()),
-        };
-        if !content.trim().is_empty() {
-            let message_id = format!("codex:{thread_id}:{id}");
-            store.index_message_with_id(&self.session_id, &message_id, role, &content)?;
-        }
         Ok(())
     }
 }
