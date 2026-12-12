@@ -170,20 +170,11 @@ fn base_command(
     session: &Session,
     context: &LaunchContext<'_>,
 ) -> CommandSpec {
-    let mut args = Vec::new();
-    let mut configured = agent.args.iter();
-    while let Some(argument) = configured.next() {
-        if agent.kind == AgentKind::Codex {
-            if argument == "--add-dir" {
-                configured.next();
-                continue;
-            }
-            if argument.starts_with("--add-dir=") {
-                continue;
-            }
-        }
-        args.push(OsString::from(argument));
-    }
+    let args = if agent.kind == AgentKind::Codex {
+        crate::codex_launch::client_args(&agent.args)
+    } else {
+        agent.args.iter().map(OsString::from).collect()
+    };
     let env = [
         (
             OsString::from("WIPS_SESSION_ID"),

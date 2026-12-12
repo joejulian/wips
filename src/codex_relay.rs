@@ -3,6 +3,7 @@ use std::io::ErrorKind;
 use std::net::Shutdown;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -60,6 +61,7 @@ impl Relay {
             cleanup: true,
         };
         let child = Command::new(std::env::current_exe()?)
+            .process_group(0)
             .args(["_codex-relay", "--session", session_id, "--directory"])
             .arg(&guard.path)
             .envs(&command.env)
@@ -155,14 +157,11 @@ pub(crate) fn run(paths: &Paths, session_id: &str, directory: PathBuf) -> Result
     listener.set_nonblocking(true)?;
     fs::write(directory.join("ready"), [])?;
     let mut idle_since = Instant::now();
+    let mut events = Events::new(session_id.to_owned(), session.agent_session_id, session.cwd);
     loop {
         match listener.accept() {
             Ok((stream, _)) => {
-                let current = store
-                    .get_session(session_id)?
-                    .context("Codex relay WIP disappeared")?;
-                let mut events =
-                    Events::new(session_id.to_owned(), current.agent_session_id, current.cwd);
+                events.reconnect();
                 if let Err(error) = connect(
                     stream,
                     &backend_socket,
@@ -266,7 +265,22 @@ fn read(websocket: &mut WebSocket<UnixStream>) -> Result<Option<Message>> {
         {
             Ok(None)
         }
-        Err(WsError::ConnectionClosed | WsError::AlreadyClosed) => Ok(Some(Message::Close(None))),
+        Err(
+            WsError::ConnectionClosed
+            | WsError::AlreadyClosed
+            | WsError::Protocol(tungstenite::error::ProtocolError::ResetWithoutClosingHandshake),
+        ) => Ok(Some(Message::Close(None))),
+        Err(WsError::Io(error))
+            if matches!(
+                error.kind(),
+                ErrorKind::ConnectionReset
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::UnexpectedEof
+                    | ErrorKind::NotConnected
+            ) =>
+        {
+            Ok(Some(Message::Close(None)))
+        }
         Err(error) => Err(error).context("read Codex WebSocket"),
     }
 }
@@ -306,7 +320,14 @@ fn forward(
             Some(Message::Text(text)) => {
                 let mut message: Value =
                     serde_json::from_str(&text).context("parse Codex terminal message")?;
-                overrides.apply(&mut message, events.cwd());
+                let preserve_saved = events.has_selected()
+                    && matches!(
+                        message["method"].as_str(),
+                        Some("thread/resume" | "thread/fork")
+                    );
+                if !preserve_saved {
+                    overrides.apply(&mut message, events.cwd());
+                }
                 events.request(&message)?;
                 backend.send(Message::Text(message.to_string().into()))?;
             }

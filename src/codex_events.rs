@@ -107,6 +107,14 @@ impl Events {
         &self.cwd
     }
 
+    pub(crate) fn has_selected(&self) -> bool {
+        self.selected != 0
+    }
+
+    pub(crate) fn reconnect(&mut self) {
+        self.pending.clear();
+    }
+
     pub(crate) fn refresh_title(&mut self, store: &Store, tmux: &Tmux) -> Result<()> {
         if std::mem::take(&mut self.title_changed) {
             if let Some(session) = store.get_session(&self.session_id)? {
@@ -126,6 +134,20 @@ impl Events {
         match message["method"].as_str() {
             Some("item/completed") => self.item(store, &params["item"], false),
             Some("turn/completed") => self.history(store, &params["turn"]),
+            Some("thread/settings/updated") => {
+                if let Some(cwd) = params["threadSettings"]["cwd"].as_str() {
+                    store.register_provider_session(
+                        &self.session_id,
+                        self.thread_id
+                            .as_deref()
+                            .context("Codex settings event has no selected thread")?,
+                        None,
+                        Path::new(cwd),
+                    )?;
+                    self.cwd = PathBuf::from(cwd);
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -363,6 +385,38 @@ mod tests {
             "Current task title"
         );
         assert_eq!(store.search("Earlier task title", false, 10)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn reconnect_keeps_selected_settings_and_discards_old_rpc_ids() -> Result<()> {
+        let (directory, store) = store()?;
+        let mut events = Events::new("pane-a".to_owned(), None, directory.path().to_path_buf());
+        events.request(&json!({"id":1,"method":"thread/start","params":{}}))?;
+        events.response(
+            &store,
+            &json!({"id":1,"result":{"thread":{"id":"thread-a"}}}),
+        )?;
+        let changed = directory.path().join("changed");
+        events.response(
+            &store,
+            &json!({"method":"thread/settings/updated","params":{
+                "threadId":"thread-a","threadSettings":{"cwd":changed}
+            }}),
+        )?;
+        events.request(
+            &json!({"id":2,"method":"thread/resume","params":{"threadId":"other-thread"}}),
+        )?;
+        events.reconnect();
+        events.response(
+            &store,
+            &json!({"id":2,"result":{"thread":{"id":"other-thread"}}}),
+        )?;
+        assert!(events.has_selected());
+        assert_eq!(events.cwd(), changed);
+        let session = store.get_session("pane-a")?.unwrap();
+        assert_eq!(session.cwd, changed);
+        assert_eq!(session.agent_session_id.as_deref(), Some("thread-a"));
         Ok(())
     }
 }

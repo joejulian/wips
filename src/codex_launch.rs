@@ -78,11 +78,35 @@ impl LaunchOverrides {
                 "--profile" | "-p" => {
                     result.add_profile(&value(&mut args)?)?;
                 }
+                "--dangerously-bypass-hook-trust" => {
+                    result
+                        .config
+                        .insert("bypass_hook_trust".to_owned(), json!(true));
+                }
                 _ if flag.starts_with("-c") && flag.len() > 2 => result.add_config(&arg[2..])?,
-                _ => {}
+                _ => result.add_attached(arg)?,
             }
         }
         Ok(result)
+    }
+
+    fn add_attached(&mut self, argument: &str) -> Result<()> {
+        for (flag, field) in [("-m", "model"), ("-s", "sandbox"), ("-a", "approvalPolicy")] {
+            if let Some(value) = argument
+                .strip_prefix(flag)
+                .filter(|value| !value.is_empty())
+            {
+                self.params.insert(field.to_owned(), json!(value));
+                return Ok(());
+            }
+        }
+        if let Some(name) = argument
+            .strip_prefix("-p")
+            .filter(|value| !value.is_empty())
+        {
+            self.add_profile(name)?;
+        }
+        Ok(())
     }
 
     fn add_profile(&mut self, name: &str) -> Result<()> {
@@ -210,12 +234,74 @@ fn append_roots(roots: &mut Vec<Value>, directories: &[String]) {
     }
 }
 
+pub(crate) fn client_args(arguments: &[String]) -> Vec<std::ffi::OsString> {
+    let mut result = Vec::new();
+    let mut arguments = arguments.iter();
+    while let Some(argument) = arguments.next() {
+        let flag = argument.split('=').next().unwrap_or(argument);
+        if matches!(
+            flag,
+            "--sandbox" | "-s" | "--ask-for-approval" | "-a" | "--add-dir"
+        ) {
+            if !argument.contains('=') {
+                arguments.next();
+            }
+            continue;
+        }
+        if matches!(
+            flag,
+            "--approve-for-me" | "--dangerously-bypass-approvals-and-sandbox"
+        ) || ["-s", "-a"]
+            .iter()
+            .any(|prefix| argument.starts_with(prefix) && argument.len() > 2)
+        {
+            continue;
+        }
+        if argument == "-c" || argument == "--config" {
+            if let Some(value) = arguments.next() {
+                if !permission_config(value) {
+                    result.extend([argument.into(), value.into()]);
+                }
+            }
+            continue;
+        }
+        let config = argument
+            .strip_prefix("--config=")
+            .or_else(|| argument.strip_prefix("-c="))
+            .or_else(|| argument.strip_prefix("-c"));
+        if config.is_some_and(permission_config) {
+            continue;
+        }
+        result.push(argument.into());
+    }
+    result
+}
+
+fn permission_config(assignment: &str) -> bool {
+    let key = assignment.split('=').next().unwrap_or(assignment).trim();
+    let root = key
+        .split('.')
+        .next()
+        .unwrap_or(key)
+        .trim_matches(['\'', '"']);
+    matches!(
+        root,
+        "approval_policy"
+            | "approvals_reviewer"
+            | "default_permissions"
+            | "sandbox_mode"
+            | "sandbox_workspace_write"
+            | "permissions"
+            | "network"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use anyhow::Result;
     use serde_json::json;
 
-    use super::LaunchOverrides;
+    use super::{LaunchOverrides, client_args};
 
     #[test]
     fn preset_choices_reach_shared_threads_and_keep_explicit_client_changes() -> Result<()> {
@@ -288,6 +374,38 @@ mod tests {
             request["params"]["config"]["sandbox_workspace_write"]["writable_roots"],
             json!(["/workspace/extra"])
         );
+        Ok(())
+    }
+
+    #[test]
+    fn remote_resume_receives_permissions_through_the_backend() -> Result<()> {
+        let args = [
+            "--sandbox",
+            "read-only",
+            "-a=never",
+            "--model",
+            "example-model",
+            "-c",
+            "model_reasoning_effort=\"low\"",
+            "--config=network.enabled=false",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            client_args(&args),
+            [
+                "--model",
+                "example-model",
+                "-c",
+                "model_reasoning_effort=\"low\""
+            ]
+            .map(std::ffi::OsString::from)
+        );
+        let overrides = LaunchOverrides::parse(&args)?;
+        let mut request = json!({"id":1,"method":"thread/resume","params":{"threadId":"example"}});
+        overrides.apply(&mut request, std::path::Path::new("/workspace"));
+        assert_eq!(request["params"]["sandbox"], "read-only");
+        assert_eq!(request["params"]["approvalPolicy"], "never");
+        assert_eq!(request["params"]["config"]["network"]["enabled"], false);
         Ok(())
     }
 }
