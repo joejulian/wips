@@ -33,3 +33,12 @@ jobs:
 
       - name: Test
         run: cargo test --locked --all-targets --all-features
+
+      - name: Build release executable
+        run: cargo build --locked --release
+
+      - name: Upload executable
+        uses: actions/upload-artifact@v3
+        with:
+          name: wips-${{ github.sha }}
+          path: target/release/wips

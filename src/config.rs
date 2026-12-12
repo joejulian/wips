@@ -86,9 +86,9 @@ pub(crate) enum ConfigError {
     IdentityArgument { agent: String, argument: String },
 
     #[error(
-        "agent preset `{agent}` overrides WIPS-managed hooks with `{argument}`; put custom hooks in a Codex configuration file so hook sources can merge"
+        "agent preset `{agent}` includes `{argument}`, which conflicts with the WIPS shared Codex transport"
     )]
-    ManagedHookArgument { agent: String, argument: String },
+    TransportArgument { agent: String, argument: String },
 }
 
 impl Default for Config {
@@ -222,40 +222,27 @@ fn validate_agent(name: &str, agent: &AgentConfig) -> std::result::Result<(), Co
         }
     }
     if agent.kind == AgentKind::Codex {
-        if let Some(argument) = managed_hook_override(&agent.args) {
-            return Err(ConfigError::ManagedHookArgument {
-                agent: name.to_owned(),
-                argument: argument.to_owned(),
-            });
+        for argument in &agent.args {
+            let flag = argument.split('=').next().unwrap_or(argument);
+            if matches!(
+                flag,
+                "--remote"
+                    | "--remote-auth-token-env"
+                    | "--no-daemon"
+                    | "--oss"
+                    | "--local-provider"
+                    | "--cd"
+                    | "-C"
+            ) || (flag.starts_with("-C") && flag.len() > 2)
+            {
+                return Err(ConfigError::TransportArgument {
+                    agent: name.to_owned(),
+                    argument: argument.clone(),
+                });
+            }
         }
     }
     Ok(())
-}
-
-fn managed_hook_override(arguments: &[String]) -> Option<&str> {
-    for (index, argument) in arguments.iter().enumerate() {
-        let value = match argument.as_str() {
-            "-c" | "--config" => arguments.get(index + 1).map(String::as_str),
-            value => value
-                .strip_prefix("--config=")
-                .or_else(|| value.strip_prefix("-c="))
-                .or_else(|| value.strip_prefix("-c").filter(|value| !value.is_empty())),
-        };
-        let Some(value) = value else {
-            continue;
-        };
-        let key = value.split_once('=').map_or(value, |(key, _)| key).trim();
-        if key == "hooks"
-            || ["SessionStart", "UserPromptSubmit", "Stop"]
-                .iter()
-                .any(|event| {
-                    key == format!("hooks.{event}") || key.starts_with(&format!("hooks.{event}."))
-                })
-        {
-            return Some(value);
-        }
-    }
-    None
 }
 
 fn conflicts_with_identity(kind: AgentKind, argument: &str) -> bool {
@@ -480,7 +467,7 @@ args = ["--verbose"]
     }
 
     #[test]
-    fn codex_managed_hook_cli_overrides_are_rejected() {
+    fn codex_custom_hooks_are_allowed() {
         for arguments in [
             vec!["-c", "hooks.Stop=[]"],
             vec!["--config", "hooks.SessionStart.0={}"],
@@ -489,9 +476,24 @@ args = ["--verbose"]
             vec!["-c", "hooks={Stop=[]}"],
         ] {
             let config = config_with(AgentKind::Codex, &arguments);
+            config.validate().expect("Codex hooks belong to the user");
+        }
+    }
+
+    #[test]
+    fn codex_transport_and_cwd_arguments_are_rejected() {
+        for argument in [
+            "--no-daemon",
+            "--remote=unix:///example.sock",
+            "--remote",
+            "--oss",
+            "--cd",
+            "-C/work",
+        ] {
+            let config = config_with(AgentKind::Codex, &[argument]);
             assert!(matches!(
                 config.validate(),
-                Err(ConfigError::ManagedHookArgument { .. })
+                Err(ConfigError::TransportArgument { .. })
             ));
         }
     }

@@ -1,5 +1,8 @@
 mod app;
+mod codex_events;
+mod codex_launch;
 mod codex_name;
+mod codex_relay;
 mod config;
 mod hook;
 mod model;

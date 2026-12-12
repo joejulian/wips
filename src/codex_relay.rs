@@ -1,0 +1,383 @@
+use std::fs::{self, DirBuilder};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::Shutdown;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::Value;
+use tungstenite::{Error as WsError, Message, WebSocket};
+use uuid::Uuid;
+
+use crate::codex_events::Events;
+use crate::codex_launch::LaunchOverrides;
+use crate::config::Config;
+use crate::paths::Paths;
+use crate::provider::CommandSpec;
+use crate::store::Store;
+
+const START_TIMEOUT: Duration = Duration::from_secs(30);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const POLL: Duration = Duration::from_millis(25);
+const MAX_MESSAGE: u64 = 64 * 1024 * 1024;
+
+struct SocketDirectory {
+    path: PathBuf,
+    cleanup: bool,
+}
+
+impl Drop for SocketDirectory {
+    fn drop(&mut self) {
+        if self.cleanup {
+            let _ = fs::remove_file(self.path.join("relay.sock"));
+            let _ = fs::remove_file(self.path.join("ready"));
+            let _ = fs::remove_dir(&self.path);
+        }
+    }
+}
+
+pub(crate) struct Relay {
+    child: Child,
+    directory: Option<SocketDirectory>,
+    detached: bool,
+}
+
+impl Relay {
+    pub(crate) fn start(paths: &Paths, session_id: &str, command: &CommandSpec) -> Result<Self> {
+        let directory = paths
+            .state_dir
+            .join(format!("cx-{}", Uuid::new_v4().simple()));
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .context("create private Codex relay directory")?;
+        let guard = SocketDirectory {
+            path: directory,
+            cleanup: true,
+        };
+        let child = Command::new(std::env::current_exe()?)
+            .args(["_codex-relay", "--session", session_id, "--directory"])
+            .arg(&guard.path)
+            .envs(&command.env)
+            .current_dir(&command.cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .context("launch Codex relay")?;
+        let mut relay = Self {
+            child,
+            directory: Some(guard),
+            detached: false,
+        };
+        let deadline = Instant::now() + START_TIMEOUT;
+        while !relay
+            .directory
+            .as_ref()
+            .expect("owned relay directory")
+            .path
+            .join("ready")
+            .exists()
+        {
+            if let Some(status) = relay.child.try_wait()? {
+                bail!("Codex relay exited before becoming ready ({status})");
+            }
+            ensure!(Instant::now() < deadline, "Codex relay startup timed out");
+            thread::sleep(POLL);
+        }
+        Ok(relay)
+    }
+
+    pub(crate) fn socket(&self) -> PathBuf {
+        self.directory
+            .as_ref()
+            .expect("owned relay directory")
+            .path
+            .join("relay.sock")
+    }
+
+    pub(crate) fn detach(mut self) {
+        // The relay owns the directory and survives runner re-exec with its TUI connection.
+        if let Some(directory) = self.directory.as_mut() {
+            directory.cleanup = false;
+        }
+        self.detached = true;
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        if !self.detached {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+pub(crate) fn run(paths: &Paths, session_id: &str, directory: PathBuf) -> Result<()> {
+    ensure!(
+        directory.parent() == Some(paths.state_dir.as_path()),
+        "Codex relay directory is outside WIPS state"
+    );
+    ensure!(
+        directory
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("cx-"))
+            .is_some_and(|id| Uuid::parse_str(id).is_ok()),
+        "invalid Codex relay directory"
+    );
+    let _directory = SocketDirectory {
+        path: directory.clone(),
+        cleanup: true,
+    };
+    let config = Config::load_or_create(paths)?;
+    let store = Store::open(&paths.database)?;
+    let session = store
+        .get_session(session_id)?
+        .context("Codex relay WIP does not exist")?;
+    let agent = config.agent(&session.agent)?;
+    let overrides = LaunchOverrides::parse(&agent.args)?;
+    let status = Command::new(&agent.program)
+        .args(["app-server", "daemon", "start"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .status()
+        .context("start shared Codex backend")?;
+    ensure!(
+        status.success(),
+        "shared Codex backend startup failed ({status})"
+    );
+    let socket = directory.join("relay.sock");
+    let listener = UnixListener::bind(&socket).context("bind Codex relay socket")?;
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
+    listener.set_nonblocking(true)?;
+    fs::write(directory.join("ready"), [])?;
+    let mut idle_since = Instant::now();
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let current = store
+                    .get_session(session_id)?
+                    .context("Codex relay WIP disappeared")?;
+                let mut events =
+                    Events::new(session_id.to_owned(), current.agent_session_id, current.cwd);
+                if let Err(error) = connect(stream, &agent.program, &store, &mut events, &overrides)
+                {
+                    eprintln!("wips: Codex relay connection failed: {error:#}");
+                }
+                idle_since = Instant::now();
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                if idle_since.elapsed() >= IDLE_TIMEOUT {
+                    return Ok(());
+                }
+                thread::sleep(POLL);
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(error).context("accept Codex terminal connection"),
+        }
+    }
+}
+
+fn connect(
+    stream: UnixStream,
+    program: &str,
+    store: &Store,
+    events: &mut Events,
+    overrides: &LaunchOverrides,
+) -> Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let mut websocket = tungstenite::accept(stream).context("accept Codex WebSocket handshake")?;
+    websocket.get_mut().set_read_timeout(Some(POLL))?;
+    let mut child = Command::new(program)
+        .args(["app-server", "proxy"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .context("connect to shared Codex backend")?;
+    let mut input = child.stdin.take().context("open Codex proxy input")?;
+    let output = child.stdout.take().context("open Codex proxy output")?;
+    let (sender, receiver) = mpsc::sync_channel(64);
+    let reader = thread::spawn(move || {
+        let mut reader = BufReader::new(output);
+        loop {
+            let line = read_message(&mut reader);
+            let done = !matches!(&line, Ok(Some(_)));
+            if sender.send(line).is_err() || done {
+                break;
+            }
+        }
+    });
+    let result = forward(
+        &mut websocket,
+        &mut input,
+        receiver,
+        store,
+        events,
+        overrides,
+    );
+    drop(input);
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = reader.join();
+    let _ = websocket.get_mut().shutdown(Shutdown::Both);
+    result
+}
+
+fn read_message(reader: &mut impl BufRead) -> Result<Option<String>> {
+    let mut bytes = Vec::new();
+    let length = reader.take(MAX_MESSAGE + 1).read_until(b'\n', &mut bytes)?;
+    if length == 0 {
+        return Ok(None);
+    }
+    ensure!(
+        length as u64 <= MAX_MESSAGE,
+        "Codex message exceeds the relay limit"
+    );
+    Ok(Some(
+        String::from_utf8(bytes).context("Codex proxy message is not UTF-8")?,
+    ))
+}
+
+fn forward(
+    websocket: &mut WebSocket<UnixStream>,
+    input: &mut impl Write,
+    receiver: Receiver<Result<Option<String>>>,
+    store: &Store,
+    events: &mut Events,
+    overrides: &LaunchOverrides,
+) -> Result<()> {
+    loop {
+        for _ in 0..64 {
+            match receiver.try_recv() {
+                Ok(Ok(Some(text))) => {
+                    let message: Value =
+                        serde_json::from_str(&text).context("parse Codex server message")?;
+                    events.response(store, &message)?;
+                    websocket.send(Message::Text(text.into()))?;
+                }
+                Ok(Ok(None)) | Err(TryRecvError::Disconnected) => return Ok(()),
+                Ok(Err(error)) => return Err(error),
+                Err(TryRecvError::Empty) => break,
+            }
+        }
+        match websocket.read() {
+            Ok(Message::Text(text)) => {
+                let mut message: Value =
+                    serde_json::from_str(&text).context("parse Codex terminal message")?;
+                overrides.apply(&mut message);
+                events.request(&message)?;
+                serde_json::to_writer(&mut *input, &message)?;
+                input.write_all(b"\n")?;
+                input.flush()?;
+            }
+            Ok(Message::Close(_)) | Err(WsError::ConnectionClosed | WsError::AlreadyClosed) => {
+                return Ok(());
+            }
+            Ok(_) => {
+                websocket.flush()?;
+            }
+            Err(WsError::Io(error))
+                if matches!(
+                    error.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) => {}
+            Err(error) => return Err(error).context("read Codex terminal WebSocket"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    use anyhow::Result;
+    use serde_json::{Value, json};
+    use tungstenite::Message;
+
+    use super::{POLL, forward};
+    use crate::codex_events::Events;
+    use crate::codex_launch::LaunchOverrides;
+    use crate::model::NewSession;
+    use crate::store::Store;
+
+    #[test]
+    fn terminal_connection_preserves_rpc_approvals_and_records_backend_identity() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("wips.sqlite");
+        let store = Store::open(&database)?;
+        store.create_or_update_tab("tab", 0, "Example")?;
+        store.create_session(&NewSession {
+            id: "pane".to_owned(),
+            tab_id: "tab".to_owned(),
+            position: 0,
+            agent: "codex".to_owned(),
+            agent_session_id: None,
+            cwd: directory.path().to_path_buf(),
+            title: "Example".to_owned(),
+            provider_ready: false,
+        })?;
+        let (terminal, relay) = UnixStream::pair()?;
+        terminal.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let (mut backend_input, upstream) = UnixStream::pair()?;
+        backend_input.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let (sender, receiver) = mpsc::sync_channel(64);
+        let cwd = directory.path().to_path_buf();
+        let worker = thread::spawn(move || -> Result<()> {
+            let mut websocket = tungstenite::accept(relay)?;
+            websocket.get_mut().set_read_timeout(Some(POLL))?;
+            let mut events = Events::new("pane".to_owned(), None, cwd);
+            let overrides = LaunchOverrides::parse(&["--model=example-model".to_owned()])?;
+            forward(
+                &mut websocket,
+                &mut &upstream,
+                receiver,
+                &store,
+                &mut events,
+                &overrides,
+            )
+        });
+        let (mut client, _) = tungstenite::client("ws://127.0.0.1/", terminal)?;
+        let request = json!({"id":1,"method":"thread/start","params":{}});
+        client.send(Message::Text(request.to_string().into()))?;
+        let mut text = String::new();
+        BufReader::new(&mut backend_input).read_line(&mut text)?;
+        let request: Value = serde_json::from_str(&text)?;
+        assert_eq!(request["params"]["model"], "example-model");
+        let response = json!({"id":1,"result":{"thread":{"id":"example-thread"}}});
+        sender.send(Ok(Some(response.to_string())))?;
+        assert_eq!(client.read()?.into_text()?.as_str(), response.to_string());
+        let approval = json!({"id":"approval","method":"item/commandExecution/requestApproval","params":{"threadId":"example-thread"}});
+        sender.send(Ok(Some(approval.to_string())))?;
+        assert_eq!(client.read()?.into_text()?.as_str(), approval.to_string());
+        let accepted = json!({"id":"approval","result":{"decision":"accept"}});
+        client.send(Message::Text(accepted.to_string().into()))?;
+        text.clear();
+        BufReader::new(&mut backend_input).read_line(&mut text)?;
+        assert_eq!(serde_json::from_str::<Value>(&text)?, accepted);
+        client.close(None)?;
+        worker.join().expect("relay thread should finish")?;
+        let store = Store::open(&database)?;
+        assert_eq!(
+            store
+                .get_session("pane")?
+                .unwrap()
+                .agent_session_id
+                .as_deref(),
+            Some("example-thread")
+        );
+        Ok(())
+    }
+}

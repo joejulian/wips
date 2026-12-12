@@ -37,7 +37,7 @@ pub(crate) fn handle(paths: &Paths) -> Result<()> {
 
 fn handle_event(paths: &Paths, logical_session_id: &str, event: &HookInput) -> Result<()> {
     let store = Store::open(&paths.database)?;
-    store.register_hook(
+    store.register_provider_session(
         logical_session_id,
         &event.session_id,
         event.transcript_path.as_deref(),

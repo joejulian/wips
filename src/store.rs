@@ -381,7 +381,7 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn register_hook(
+    pub(crate) fn register_provider_session(
         &self,
         session_id: &str,
         agent_session_id: &str,
@@ -1096,7 +1096,7 @@ mod tests {
                 .provider_ready
         );
 
-        store.register_hook(
+        store.register_provider_session(
             "session",
             "provider-session",
             Some(Path::new("/work/session/transcript.jsonl")),
@@ -1126,7 +1126,7 @@ mod tests {
         assert_eq!(session.workflow_state, WorkflowState::Open);
         assert_eq!(session.runtime_state, RuntimeState::Creating);
 
-        store.register_hook(
+        store.register_provider_session(
             "session",
             "019c6166-2eb2-7000-8000-000000000001",
             Some(Path::new("/work/session/transcript.jsonl")),

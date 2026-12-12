@@ -156,11 +156,10 @@ WIPS owns provider session identity and resume arguments. Do not put Codex
 preset; configuration validation rejects identity options that would conflict
 with WIPS.
 
-WIPS also owns the Codex CLI overrides for `SessionStart`,
-`UserPromptSubmit`, and `Stop`. Put other Codex hooks in the normal Codex
-configuration files, where hook sources merge; a preset that directly
-overrides one of those three hook keys is rejected rather than silently
-replacing either hook.
+WIPS owns the Codex connection and working directory. Configure model, reasoning,
+approval, and sandbox choices in the preset. Configure custom hooks in Codex.
+Preset flags that select another connection or working directory produce a
+configuration error.
 
 WIPS does not add approval, sandbox, or permission-bypass flags. Any optional
 provider flags in `args` are an explicit local configuration choice and retain
@@ -186,10 +185,9 @@ uses the provider's resume mechanism where a provider session ID is available.
 Completed records remain available to history-oriented commands such as
 `wips list --all`.
 
-`wips search WORDS...` queries the local message index populated by
-`UserPromptSubmit` and `Stop` hooks. Hook delivery is part of search and resume
-bookkeeping; provider transcripts remain the provider's own files and are not
-replaced by the WIPS index.
+`wips search WORDS...` queries the local message index. Codex server events and
+history pages supply Codex messages. Claude hooks supply Claude messages.
+Provider transcripts remain available through their respective providers.
 
 ## Provider integration
 
@@ -199,45 +197,41 @@ generated `--settings` document. Its `SessionStart`, `UserPromptSubmit`, and
 `Stop` hooks use Claude's exec form: the current WIPS executable is the command
 and `["hook"]` is the argument vector, with no hook shell involved.
 
-Codex generates its session ID when the real interactive session starts. WIPS
-launches Codex normally and injects stable `-c` definitions for the same three
-lifecycle events. The hook command is exactly:
+### Connect Codex to the shared backend
 
-```sh
-"$WIPS_EXECUTABLE" hook
-```
+WIPS starts the shared Codex daemon through `codex app-server daemon start`.
+Each Codex terminal connects through a private Unix socket relay. The relay
+uses `codex app-server proxy` to connect to the daemon.
 
-The executable path, logical WIP session ID, and state identifiers are passed
-through environment variables, which keeps the reviewed Codex hook definition
-stable across panes and sessions.
+The relay associates successful `thread/start`, `thread/resume`, and
+`thread/fork` responses with the pane's WIP record. Each association stores
+the conversation ID before the terminal receives the response.
 
-After the `SessionStart` hook supplies Codex's provider session ID, WIPS polls
-the thread's explicit name from Codex's local state database using a read-only
-connection. It does not open the thread in app-server or infer a tab title from
-terminal output.
+The relay indexes completed user messages and final assistant messages for
+that conversation. It also indexes history pages delivered during resume.
+Native message IDs prevent duplicate entries when the server replays messages.
+Distinct messages with identical text remain distinct search entries.
 
-### Trusting the Codex hook
+The terminal receives approval requests, tool requests, errors, and events
+through the same connection. Preset model, reasoning, approval, and sandbox
+choices apply to server thread requests. User changes in the terminal take
+precedence over these launch defaults.
 
-Codex requires review before a non-managed command hook can run. When Codex
-reports that the WIPS hook needs review, open `/hooks`, inspect the three WIPS
-lifecycle entries, and trust them. Codex hashes the exact definition, so a new
-or changed definition requires review again.
+The relay runs separately from the WIPS runner. A runner reload preserves
+the terminal connection. A disconnected terminal can reconnect through the
+relay for 30 seconds. After that idle period, the relay removes its private
+socket directory and exits. WIPS leaves the shared daemon running.
 
-WIPS intentionally does not pass `--dangerously-bypass-hook-trust`. Until the
-hook is trusted, Codex skips it; session-ID capture and searchable message
-indexing for that run may therefore be incomplete.
+Codex creates the conversation during interactive startup. WIPS records its ID
+from the server response before a model turn starts.
 
-### Why WIPS starts Codex interactively
+WIPS reads explicit conversation names from Codex's local state database to
+update tab titles. This read preserves the active conversation and its settings.
 
-A background `codex exec noop` can obtain a Codex session ID, but it also
-creates a synthetic model turn, consumes prompt/model tokens, and pollutes the
-conversation that the user later resumes. WIPS instead learns the ID from the
-`SessionStart` hook of the actual interactive conversation.
-
-Creating an empty thread through the Codex app server is not a substitute: an
-empty app-server thread is not yet a durable provider conversation that can be
-relied on for later CLI resume. WIPS therefore uses the provider's real session
-lifecycle rather than manufacturing a placeholder turn or empty thread.
+Existing Codex conversations retain their stored IDs and resume through the
+shared backend on their next launch. Existing running sessions retain their
+current connection. The legacy hook handler supports those sessions until
+they exit. Claude continues to use its existing hooks.
 
 ## Files and XDG paths
 

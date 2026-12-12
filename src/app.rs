@@ -18,6 +18,7 @@ use signal_hook::consts::SIGUSR2;
 use uuid::Uuid;
 
 use crate::codex_name::CodexNameSync;
+use crate::codex_relay::{self, Relay};
 use crate::config::{AgentConfig, AgentKind, Config};
 use crate::hook;
 use crate::model::{NewSession, RuntimeState, Session, Tab, WorkflowState};
@@ -83,6 +84,13 @@ enum Action {
     Doctor,
     #[command(hide = true)]
     Hook,
+    #[command(name = "_codex-relay", hide = true)]
+    CodexRelay {
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        directory: PathBuf,
+    },
     #[command(name = "_run", hide = true)]
     Run {
         #[arg(long)]
@@ -190,6 +198,10 @@ pub(crate) fn run() -> Result<u8> {
         Action::Doctor => doctor(&paths),
         Action::Hook => {
             hook::handle(&paths)?;
+            Ok(0)
+        }
+        Action::CodexRelay { session, directory } => {
+            codex_relay::run(&paths, &session, directory)?;
             Ok(0)
         }
         Action::Run {
@@ -402,7 +414,7 @@ fn spawn_agent(
     let claude_settings_path = paths
         .state_dir
         .join(format!("claude-hooks-{}.json", session.id));
-    let launch = LaunchContext {
+    let mut launch = LaunchContext {
         logical_session_id: &session.id,
         current_exe: &current_exe,
         state_dir: &paths.state_dir,
@@ -410,10 +422,19 @@ fn spawn_agent(
         claude_settings_path: &claude_settings_path,
         tmux_socket: &config.tmux.socket,
         tmux_session: &config.tmux.session,
+        codex_socket_path: Path::new(""),
     };
     if agent.kind == AgentKind::Claude {
         write_claude_settings(&claude_settings_path, &current_exe)?;
     }
+    let relay = if agent.kind == AgentKind::Codex {
+        let bootstrap = build_new_command(agent, session, &launch)?;
+        Some(Relay::start(paths, &session.id, &bootstrap)?)
+    } else {
+        None
+    };
+    let codex_socket = relay.as_ref().map(Relay::socket).unwrap_or_default();
+    launch.codex_socket_path = &codex_socket;
     let is_new = should_start_new(session.runtime_state, session.provider_ready);
     let command = if is_new {
         build_new_command(agent, session, &launch)?
@@ -437,6 +458,9 @@ fn spawn_agent(
             session.agent, command.program
         )
     })?;
+    if let Some(relay) = relay {
+        relay.detach();
+    }
     store.record_running(&session.id, pane_id)?;
     Ok(RunnerChild::Spawned(child))
 }
@@ -985,9 +1009,7 @@ fn doctor(paths: &Paths) -> Result<u8> {
             default_missing |= name == &config.default_agent;
         }
     }
-    println!(
-        "note codex    Review and trust WIPS SessionStart/UserPromptSubmit/Stop hooks once with /hooks"
-    );
+    println!("note codex    Codex uses a private relay to the shared app-server daemon");
     if default_missing {
         bail!("default agent `{}` is not executable", config.default_agent);
     }
