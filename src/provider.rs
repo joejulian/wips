@@ -14,8 +14,6 @@ use uuid::Uuid;
 use crate::config::{AgentConfig, AgentKind};
 use crate::model::Session;
 
-const WIPS_HOOK_COMMAND: &str = r#""$WIPS_EXECUTABLE" hook"#;
-const CODEX_HOOK_EVENTS: [&str; 3] = ["SessionStart", "UserPromptSubmit", "Stop"];
 const CLAUDE_HOOK_EVENTS: [&str; 3] = ["SessionStart", "UserPromptSubmit", "Stop"];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -35,6 +33,7 @@ pub(crate) struct LaunchContext<'a> {
     pub(crate) state_dir: &'a Path,
     pub(crate) config_path: &'a Path,
     pub(crate) claude_settings_path: &'a Path,
+    pub(crate) codex_socket_path: &'a Path,
 }
 
 #[derive(Debug, Error)]
@@ -71,7 +70,7 @@ pub(crate) fn build_new_command(
     let mut command = base_command(agent, session, context);
 
     match &agent.kind {
-        AgentKind::Codex => command.args.extend(codex_hook_overrides()),
+        AgentKind::Codex => add_codex_transport(&mut command.args, session, context),
         AgentKind::Claude => {
             let session_id = claude_session_id(session)?;
             add_claude_settings(&mut command.args, context.claude_settings_path);
@@ -93,7 +92,7 @@ pub(crate) fn build_resume_command(
 
     match &agent.kind {
         AgentKind::Codex => {
-            command.args.extend(codex_hook_overrides());
+            add_codex_transport(&mut command.args, session, context);
             command.args.push(OsString::from("resume"));
             command.args.push(OsString::from(session_id));
         }
@@ -108,17 +107,14 @@ pub(crate) fn build_resume_command(
     Ok(command)
 }
 
-pub(crate) fn codex_hook_overrides() -> Vec<OsString> {
-    let mut args = Vec::with_capacity(CODEX_HOOK_EVENTS.len() * 2);
-
-    for event in CODEX_HOOK_EVENTS {
-        args.push(OsString::from("-c"));
-        args.push(OsString::from(format!(
-            r#"hooks.{event}=[{{hooks=[{{type="command",command='{WIPS_HOOK_COMMAND}'}}]}}]"#
-        )));
-    }
-
-    args
+fn add_codex_transport(args: &mut Vec<OsString>, session: &Session, context: &LaunchContext<'_>) {
+    args.push(OsString::from("--remote"));
+    let mut endpoint = OsString::from("unix://");
+    endpoint.push(context.codex_socket_path);
+    args.push(endpoint);
+    // Remote clients need an explicit working directory on the server.
+    args.push(OsString::from("--cd"));
+    args.push(session.cwd.as_os_str().to_owned());
 }
 
 pub(crate) fn claude_settings_document(current_exe: &Path) -> Result<Value, ProviderError> {
@@ -174,7 +170,11 @@ fn base_command(
     session: &Session,
     context: &LaunchContext<'_>,
 ) -> CommandSpec {
-    let args = agent.args.iter().map(OsString::from).collect();
+    let args = if agent.kind == AgentKind::Codex {
+        crate::codex_launch::client_args(&agent.args)
+    } else {
+        agent.args.iter().map(OsString::from).collect()
+    };
     let env = [
         (
             OsString::from("WIPS_SESSION_ID"),
@@ -263,7 +263,7 @@ mod tests {
 
     use super::{
         CommandSpec, LaunchContext, ProviderError, build_new_command, build_resume_command,
-        claude_settings_document, codex_hook_overrides, write_claude_settings,
+        claude_settings_document, write_claude_settings,
     };
     use crate::config::{AgentConfig, AgentKind};
     use crate::model::{RuntimeState, Session, WorkflowState};
@@ -295,7 +295,16 @@ mod tests {
                 OsString::from("*.rs"),
             ]
         );
-        assert_eq!(&command.args[3..], codex_hook_overrides());
+        assert_eq!(
+            &command.args[3..],
+            [
+                "--remote",
+                "unix:///state dir/codex.sock",
+                "--cd",
+                "/work tree/literal;$(command)"
+            ]
+            .map(OsString::from)
+        );
         assert!(!command.args.iter().any(|arg| arg == "resume"));
         assert!(
             !command
@@ -316,29 +325,18 @@ mod tests {
 
         assert_eq!(command.args[0], "--search");
         assert_eq!(
+            &command.args[1..command.args.len() - 2],
+            [
+                "--remote",
+                "unix:///state dir/codex.sock",
+                "--cd",
+                "/work tree/literal;$(command)"
+            ]
+            .map(OsString::from)
+        );
+        assert_eq!(
             &command.args[command.args.len() - 2..],
             [OsString::from("resume"), OsString::from(CODEX_SESSION_ID)]
-        );
-    }
-
-    #[test]
-    fn codex_hook_overrides_are_stable_single_argv_values() {
-        assert_eq!(
-            codex_hook_overrides(),
-            [
-                OsString::from("-c"),
-                OsString::from(
-                    r#"hooks.SessionStart=[{hooks=[{type="command",command='"$WIPS_EXECUTABLE" hook'}]}]"#,
-                ),
-                OsString::from("-c"),
-                OsString::from(
-                    r#"hooks.UserPromptSubmit=[{hooks=[{type="command",command='"$WIPS_EXECUTABLE" hook'}]}]"#,
-                ),
-                OsString::from("-c"),
-                OsString::from(
-                    r#"hooks.Stop=[{hooks=[{type="command",command='"$WIPS_EXECUTABLE" hook'}]}]"#,
-                ),
-            ]
         );
     }
 
@@ -477,6 +475,7 @@ mod tests {
             state_dir: Path::new("/state dir"),
             config_path: Path::new("/config dir/wips.toml"),
             claude_settings_path: Path::new("/state dir/claude-settings.json"),
+            codex_socket_path: Path::new("/state dir/codex.sock"),
         }
     }
 

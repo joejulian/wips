@@ -381,7 +381,7 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn register_hook(
+    pub(crate) fn register_provider_session(
         &self,
         session_id: &str,
         agent_session_id: &str,
@@ -562,6 +562,27 @@ impl Store {
         role: MessageRole,
         content: &str,
     ) -> Result<()> {
+        self.index_message_record(session_id, message_id, role, content, true)
+    }
+
+    pub(crate) fn index_history_message_with_id(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        role: MessageRole,
+        content: &str,
+    ) -> Result<()> {
+        self.index_message_record(session_id, message_id, role, content, false)
+    }
+
+    fn index_message_record(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        role: MessageRole,
+        content: &str,
+        update_title: bool,
+    ) -> Result<()> {
         let now = now_timestamp()?;
         let transaction =
             Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)
@@ -587,7 +608,7 @@ impl Store {
             .with_context(|| format!("index message for session {session_id}"))?;
 
         if changed.is_some() {
-            let title = (role == MessageRole::User)
+            let title = (update_title && role == MessageRole::User)
                 .then(|| title_from_prompt(content))
                 .flatten();
             let updated = if let Some(title) = title {
@@ -1096,7 +1117,7 @@ mod tests {
                 .provider_ready
         );
 
-        store.register_hook(
+        store.register_provider_session(
             "session",
             "provider-session",
             Some(Path::new("/work/session/transcript.jsonl")),
@@ -1126,7 +1147,7 @@ mod tests {
         assert_eq!(session.workflow_state, WorkflowState::Open);
         assert_eq!(session.runtime_state, RuntimeState::Creating);
 
-        store.register_hook(
+        store.register_provider_session(
             "session",
             "019c6166-2eb2-7000-8000-000000000001",
             Some(Path::new("/work/session/transcript.jsonl")),
@@ -1154,7 +1175,7 @@ mod tests {
         assert_eq!(completed.runtime_state, RuntimeState::Exited);
         assert!(completed.tmux_pane_id.is_none());
         assert!(completed.completed_at.is_some());
-        assert!(store.list_open_sessions()?.is_empty());
+        assert_eq!(store.list_open_sessions()?, Vec::<Session>::new());
         Ok(())
     }
 
@@ -1168,8 +1189,8 @@ mod tests {
 
         store.complete_pane("only")?;
 
-        assert!(store.list_open_tabs()?.is_empty());
-        assert!(store.list_open_sessions()?.is_empty());
+        assert_eq!(store.list_open_tabs()?, Vec::<Tab>::new());
+        assert_eq!(store.list_open_sessions()?, Vec::<Session>::new());
         let (workflow_state, window_id, completed_at) = store.connection.query_row(
             "SELECT workflow_state, tmux_window_id, completed_at FROM tabs WHERE id = 'tab'",
             [],
@@ -1321,7 +1342,7 @@ mod tests {
         )?;
         assert_eq!(store.search("alpha beta", false, 20)?.len(), 1);
         assert_eq!(store.search("OR", false, 20)?.len(), 1);
-        assert!(store.search("   ", false, 20)?.is_empty());
+        assert_eq!(store.search("   ", false, 20)?, Vec::<SearchHit>::new());
 
         store.index_message_with_id(
             "session",
@@ -1329,7 +1350,10 @@ mod tests {
             MessageRole::Assistant,
             "gamma replacement",
         )?;
-        assert!(store.search("alpha alone", false, 20)?.is_empty());
+        assert_eq!(
+            store.search("alpha alone", false, 20)?,
+            Vec::<SearchHit>::new()
+        );
         assert_eq!(store.search("gamma", false, 20)?.len(), 1);
         Ok(())
     }
@@ -1342,9 +1366,12 @@ mod tests {
         store.index_message("session", MessageRole::User, "remember porcupine")?;
 
         store.complete_tab("tab")?;
-        assert!(store.list_open_tabs()?.is_empty());
-        assert!(store.list_open_sessions()?.is_empty());
-        assert!(store.search("porcupine", false, 20)?.is_empty());
+        assert_eq!(store.list_open_tabs()?, Vec::<Tab>::new());
+        assert_eq!(store.list_open_sessions()?, Vec::<Session>::new());
+        assert_eq!(
+            store.search("porcupine", false, 20)?,
+            Vec::<SearchHit>::new()
+        );
 
         let sessions = store.list_sessions(true)?;
         assert_eq!(sessions.len(), 1);
